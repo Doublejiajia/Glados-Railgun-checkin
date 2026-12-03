@@ -2,6 +2,7 @@ import requests
 import os
 import re
 import sys
+import time
 import hashlib
 import logging
 from enum import Enum
@@ -32,6 +33,7 @@ class APIEndpoint(Enum):
     """API端点"""
 
     CHECKIN = "/api/user/checkin"
+    CHECKIN_CHALLENGE = "/api/user/checkin/challenge"
     STATUS = "/api/user/status"
     POINTS = "/api/user/points"
     EXCHANGE = "/api/user/exchange"
@@ -274,6 +276,7 @@ class API:
     """API 调用"""
 
     CHECKIN_URL = APIEndpoint.CHECKIN.value
+    CHECKIN_CHALLENGE_URL = APIEndpoint.CHECKIN_CHALLENGE.value
     STATUS_URL = APIEndpoint.STATUS.value
     POINTS_URL = APIEndpoint.POINTS.value
     EXCHANGE_URL = APIEndpoint.EXCHANGE.value
@@ -430,19 +433,68 @@ class API:
         """获取签到数据"""
         return {"token": self.domain}
 
+    """前端 proof 算法的盐值，来自 checkinProof 实现"""
+    PROOF_SALT = "glados-observe-v1"
+
+    """服务端要求 challenge 下发后至少等待 2.5 秒才提交"""
+    CHALLENGE_MIN_DELAY = 2.5
+
+    @classmethod
+    def _checkin_proof(cls, nonce: str) -> str:
+        """proof = SHA256(nonce + '.' + salt)"""
+        return hashlib.sha256(f"{nonce}.{cls.PROOF_SALT}".encode("utf-8")).hexdigest()
+
+    def _get_challenge(self, cookies: str) -> Optional[Dict]:
+        """获取签到挑战（nonce 等），失败返回 None"""
+        url = self._get_full_url(self.CHECKIN_CHALLENGE_URL)
+        data = self._request_json(url, "GET", None, cookies)
+        if not isinstance(data, dict):
+            return None
+        if data.get("code") != 0 or not data.get("nonce"):
+            self._log("warning", LogEmoji.WARNING, f"获取签到挑战失败: {data}", force=True)
+            return None
+        return data
+
+    def _build_checkin_payload(self, cookies: str) -> Optional[Dict[str, str]]:
+        """按前端流程拼出带挑战凭证的签到请求体"""
+        challenge = self._get_challenge(cookies)
+        if challenge is None:
+            return None
+
+        nonce = challenge["nonce"]
+        if challenge.get("turnstile"):
+            # 浏览器里由 Cloudflare Turnstile 产出 token，脚本算不出来
+            self._log("warning", LogEmoji.WARNING, "本次签到要求 Cloudflare Turnstile 人机验证, 脚本无法完成, 请在浏览器手动签到一次", force=True)
+            return None
+
+        # 前端同样会等待 challenge 下发后至少 2.5 秒
+        time.sleep(self.CHALLENGE_MIN_DELAY)
+
+        return {
+            "token": self.domain,
+            "nonce": nonce,
+            "proof": self._checkin_proof(nonce),
+            "tsState": "off",
+        }
+
     @log_method
     def checkin(self, cookies: str) -> Dict[str, Union[str, CheckinStatus]]:
         """执行签到"""
         url = self._get_full_url(self.CHECKIN_URL)
-        checkin_data = self._get_checkin_data()
-        data = self._request_json(url, "POST", checkin_data, cookies)
-
         result = {
             "status": "签到失败",
             "points": "0",
             "message": "",
             "code": CheckinStatus.FAILURE,
         }
+
+        checkin_data = self._build_checkin_payload(cookies)
+        if checkin_data is None:
+            result["message"] = "未能获取签到挑战"
+            self._log("warning", LogEmoji.WARNING, "签到失败: 未拿到有效挑战", force=True)
+            return result
+
+        data = self._request_json(url, "POST", checkin_data, cookies)
 
         if data is None:
             self._log("warning", LogEmoji.WARNING, "签到失败", force=True)
@@ -465,6 +517,11 @@ class API:
             result["status"] = "重复签到"
             result["points"] = "0"
             result["message"] = message
+        elif code == 5:
+            self._log("warning", LogEmoji.WARNING, f"{{ code : {code}, message : {message} }}", force=True)
+            result["code"] = CheckinStatus.FAILURE
+            result["status"] = "签到失败"
+            result["message"] = message or "Cloudflare 人机验证失败"
         else:
             self._log("info", LogEmoji.FAIL, f"{{ code : {code}, message : {message} }}", force=True)
             result["code"] = CheckinStatus.FAILURE
