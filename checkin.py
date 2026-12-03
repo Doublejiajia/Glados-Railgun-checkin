@@ -19,6 +19,7 @@ class CheckinStatus(Enum):
     REPEAT = 1
     FAILURE = -2
     NOT_APPLICABLE = -3  # 客户端判定：域名不适用或同账号已签到，不计入失败
+    HUMAN_REQUIRED = -4  # 客户端判定：需要人工完成 Cloudflare 人机验证，不是故障
 
 
 class ExchangePlan(Enum):
@@ -490,8 +491,10 @@ class API:
 
         checkin_data = self._build_checkin_payload(cookies)
         if checkin_data is None:
-            result["message"] = "未能获取签到挑战"
-            self._log("warning", LogEmoji.WARNING, "签到失败: 未拿到有效挑战", force=True)
+            result["message"] = "需要人工完成人机验证"
+            self._log("warning", LogEmoji.WARNING, "本次签到需要 Cloudflare Turnstile 人机验证, 请在浏览器手动签到一次; 不计入故障", force=True)
+            result["code"] = CheckinStatus.HUMAN_REQUIRED
+            result["status"] = "需人工验证"
             return result
 
         data = self._request_json(url, "POST", checkin_data, cookies)
@@ -689,10 +692,16 @@ class Checker:
 
     def _resolve_unmatched_domains(self, cookie_idx: int, cookie_results: List[CheckinResult]) -> None:
         """各域名的 Cookie 不通用：只要在任一域名上通过鉴权，其余域名的失败就不算故障"""
-        if all(result.code == CheckinStatus.FAILURE for result in cookie_results):
+        if all(result.code in (CheckinStatus.FAILURE, CheckinStatus.NOT_APPLICABLE) for result in cookie_results) and any(
+            result.code == CheckinStatus.FAILURE for result in cookie_results
+        ):
             tried = ", ".join(result.domain for result in cookie_results)
             logger.error(f"{LogEmoji.COOKIE}[{cookie_idx}] {LogEmoji.ERROR} 该 Cookie 在 {tried} 上均返回 -2 未授权: Cookie 已失效，或不属于以上任何域名，请重新登录后获取最新 Cookie。")
             return
+
+        human_domains = [result.domain for result in cookie_results if result.code == CheckinStatus.HUMAN_REQUIRED]
+        if human_domains:
+            logger.warning(f"{LogEmoji.WARNING} {LogEmoji.COOKIE}[{cookie_idx}] 域名 {', '.join(human_domains)} 需要人机验证, 脚本无法代办; 请用浏览器打开签到页手动签到一次, 其余域名不受影响。")
 
         for result in cookie_results:
             if result.code == CheckinStatus.FAILURE:
@@ -700,6 +709,8 @@ class Checker:
                 result.status = "域名不适用"
                 result.exchange = "未兑换"
                 self._log(cookie_idx, result.domain, LogEmoji.INFO, "该 Cookie 不属于此域名, 已跳过（不计入失败）", force=True)
+            elif result.code == CheckinStatus.HUMAN_REQUIRED:
+                result.exchange = "未兑换"
 
     def _checkin_on_domain(self, cookie: str, cookie_idx: int, domain: str, already_completed: bool = False) -> CheckinResult:
         result = CheckinResult(cookie_idx, domain)
@@ -763,10 +774,13 @@ class Checker:
         repeat_count = sum(1 for r in results if r["code"] == CheckinStatus.REPEAT)
         fail_count = sum(1 for r in results if r["code"] == CheckinStatus.FAILURE)
         skip_count = sum(1 for r in results if r["code"] == CheckinStatus.NOT_APPLICABLE)
+        human_count = sum(1 for r in results if r["code"] == CheckinStatus.HUMAN_REQUIRED)
 
         title = f"GLaDOS 签到, 成功{success_count}, 失败{fail_count}, 重复{repeat_count}"
         if skip_count:
             title += f", 跳过{skip_count}"
+        if human_count:
+            title += f", 需人工验证{human_count}"
 
         send_content_lines = []
         log_content_lines = []
@@ -793,6 +807,7 @@ def main() -> int:
     """主函数，返回进程退出码"""
     config: Optional[Config] = None
     failed = True
+    human_required = False
     title, content = "# 脚本执行出错", ""
 
     try:
@@ -815,6 +830,7 @@ def main() -> int:
             logger.info(f"\n{LogEmoji.END}========== 签到总结 ==========\n{title}\n{log_content}")
 
             failed = any(result.code == CheckinStatus.FAILURE for result in checker.results)
+            human_required = any(result.code == CheckinStatus.HUMAN_REQUIRED for result in checker.results)
     except Exception as e:
         logger.error(f"{LogEmoji.ERROR} 主程序执行过程中发生未预期的错误: {e}")
         title, content = "# 脚本执行出错", str(e)
@@ -827,6 +843,8 @@ def main() -> int:
         logger.error(f"{LogEmoji.ERROR} 存在签到失败的任务, 以退出码 1 结束。")
         return 1
 
+    if human_required:
+        logger.warning(f"{LogEmoji.WARNING} 有域名要求人机验证, 脚本无法代办; 本次不算故障, 但请手动签到一次。")
     logger.info(f"{LogEmoji.END} 签到完成")
     return 0
 
