@@ -114,6 +114,9 @@ class Config:
     ENV_CAPTCHA_HTTP_PROXY = "CAPTCHA_HTTP_PROXY"
     ENV_CAPTCHA_TIMEOUT = "CAPTCHA_TIMEOUT"
 
+    """运行模式: checkin = 尝试签到; verify = 只读核对（不签到、不兑换）"""
+    ENV_MODE = "GLADOS_MODE"
+
     """默认兑换计划"""
     DEFAULT_EXCHANGE_PLAN = "plan500"
 
@@ -151,6 +154,7 @@ class Config:
         self.domains: List[str] = list(self.DOMAINS)
         self.exchange_plan: str = self.DEFAULT_EXCHANGE_PLAN
         self.verbose: bool = self.DEFAULT_VERBOSE
+        self.mode: str = "checkin"
         self.user_agent: str = ""
         self.captcha_api: str = ""
         self.captcha_key: str = ""
@@ -246,6 +250,16 @@ class Config:
         self.captcha_key = (os.environ.get(self.ENV_CAPTCHA_KEY) or "").strip()
         self.captcha_proxy = (os.environ.get(self.ENV_CAPTCHA_PROXY) or "").strip()
         self.captcha_http_proxy = (os.environ.get(self.ENV_CAPTCHA_HTTP_PROXY) or "").strip()
+        mode_env = (os.environ.get(self.ENV_MODE) or "").strip().lower()
+        if mode_env in ("checkin", "verify"):
+            self.mode = mode_env
+        elif mode_env:
+            logger.warning(f"{LogEmoji.WARNING} 环境变量 '{self.ENV_MODE}' 的值 '{mode_env}' 无效, 可选 checkin / verify, 使用默认 checkin。")
+        if self.mode == "verify":
+            logger.info(f"{LogEmoji.INFO} 运行模式: verify（只读核对, 不签到、不兑换）")
+        else:
+            logger.info(f"{LogEmoji.INFO} 运行模式: checkin（尝试签到）")
+
         timeout_env = (os.environ.get(self.ENV_CAPTCHA_TIMEOUT) or "").strip()
         if timeout_env:
             try:
@@ -720,6 +734,42 @@ class API:
             return "None 积分", 0
 
     @log_method
+    def get_ledger(self, cookies: str) -> Dict[str, object]:
+        """只读解析积分流水：当天签到入账与连续天数"""
+        url = self._get_full_url(self.POINTS_URL)
+        data = self._request_json(url, "GET", None, cookies)
+        if not isinstance(data, dict) or data.get("code") not in (0, "0"):
+            return {}
+
+        history = data.get("history") or []
+        today = time.strftime("%Y-%m-%d", time.localtime())
+
+        today_points = 0.0
+        latest_date = None
+        for item in history:
+            if item.get("business") != "system:checkin":
+                continue
+            day = item.get("detail")
+            if not isinstance(day, str):
+                continue
+            if latest_date is None or day > latest_date:
+                latest_date = day
+            if day == today:
+                try:
+                    today_points += float(item.get("change") or 0)
+                except (TypeError, ValueError):
+                    pass
+
+        streak = data.get("streak")
+        if streak is None and latest_date:
+            streak = None  # 接口没给就不猜
+        return {
+            "today_points": int(today_points) if today_points else 0,
+            "latest_date": latest_date,
+            "streak": streak,
+        }
+
+    @log_method
     def exchange(self, cookies: str, plan: str) -> str:
         """执行兑换"""
         url = self._get_full_url(self.EXCHANGE_URL)
@@ -919,6 +969,89 @@ class Checker:
         """获取所有结果"""
         return [result.to_dict() for result in self.results]
 
+    def _ledger_today(self, cookie: str, cookie_idx: int, domain: str) -> Optional[Dict[str, object]]:
+        """只读核对：状态、积分、当天是否已有签到入账"""
+        with API(
+            domain,
+            cookie_idx,
+            verbose=self.config.verbose,
+            user_agent=self.config.user_agent,
+        ) as api:
+            self._log(cookie_idx, domain, LogEmoji.STATUS, "只读查询状态")
+            days_str, status_code = api.get_status(cookie)
+            if status_code != CheckinStatus.SUCCESS.value:
+                self._log(cookie_idx, domain, LogEmoji.WARNING, "该域名未通过鉴权", force=True)
+                return None
+
+            points_str, points_num = api.get_points(cookie)
+            ledger = api.get_ledger(cookie)
+            return {
+                "domain": domain,
+                "days": days_str,
+                "points": points_str,
+                "points_num": points_num,
+                "ledger": ledger,
+            }
+
+    def verify_all(self) -> None:
+        """只读核对：不签到、不兑换，只报告账号状态与当天入账"""
+        cookie_count = len(self.config.cookies_list)
+        logger.info(f"{LogEmoji.INFO} 共 {cookie_count} 个 Cookie, {len(self.config.domains)} 个域名, 只读核对")
+
+        for cookie_idx, cookie in enumerate(self.config.cookies_list, 1):
+            logger.info(f"{LogEmoji.START} ========== 核对 Cookie {cookie_idx} ==========")
+            checked = None
+            tried = []
+            for domain in self.config.domains:
+                tried.append(domain)
+                info = self._ledger_today(cookie, cookie_idx, domain)
+                if info:
+                    checked = info
+                    break
+                self._log(cookie_idx, domain, LogEmoji.INFO, "该域名不认可这份 Cookie, 继续尝试下一个", force=True)
+
+            if not checked:
+                logger.error(f"{LogEmoji.COOKIE}[{cookie_idx}] {LogEmoji.ERROR} 在 {', '.join(tried)} 上均未通过鉴权: Cookie 已失效, 请重新登录后更新 Secret。")
+                self.results.append(CheckinResult(cookie_idx, tried[0] if tried else "-", status="Cookie 失效", code=CheckinStatus.FAILURE))
+                continue
+
+            ledger = checked["ledger"] or {}
+            today = ledger.get("today_points")
+            streak = ledger.get("streak")
+            if today:
+                status = f"今日已入账 +{today}"
+                code = CheckinStatus.SUCCESS
+            else:
+                status = "今日尚未入账（请在浏览器签到）"
+                code = CheckinStatus.HUMAN_REQUIRED
+
+            result = CheckinResult(
+                cookie_idx,
+                checked["domain"],
+                status=status,
+                days=str(checked["days"]),
+                points_total=str(checked["points"]),
+                exchange=f"连续签到 {streak} 天" if streak is not None else "未兑换",
+                code=code,
+            )
+            self.results.append(result)
+            self._log(cookie_idx, checked["domain"], LogEmoji.SUCCESS if today else LogEmoji.WARNING, status, force=True)
+
+    def format_verify_results(self) -> Tuple[str, str, str]:
+        """只读核对的总结"""
+        results = self.get_results()
+        ok = sum(1 for r in results if r["code"] == CheckinStatus.SUCCESS)
+        pending = sum(1 for r in results if r["code"] == CheckinStatus.HUMAN_REQUIRED)
+        bad = sum(1 for r in results if r["code"] == CheckinStatus.FAILURE)
+
+        title = f"GLaDOS 核对, 已入账{ok}, 待签到{pending}, Cookie 失效{bad}"
+        lines = [
+            f"#{i} {r['status']} | 剩余 {r['days']} | 总积分 {r['points_total']} | {r['exchange']}"
+            for i, r in enumerate(results, 1)
+        ]
+        content = "\n".join(lines)
+        return title, content, content
+
     def format_results(self) -> Tuple[str, str, str]:
         """格式化结果"""
         results = self.get_results()
@@ -972,18 +1105,29 @@ def main() -> int:
             logger.error(f"{LogEmoji.ERROR} 未找到有效的 Cookie, 退出程序。")
             title, content = "# 未找到 cookies!", ""
         else:
-            # 2. 执行签到
-            logger.info(f"{LogEmoji.START} 步骤 2: 执行签到")
             checker = Checker(config)
-            checker.checkin_all()
+            if config.mode == "verify":
+                # 2. 只读核对
+                logger.info(f"{LogEmoji.START} 步骤 2: 只读核对（不签到、不兑换）")
+                checker.verify_all()
 
-            # 3. 格式化结果
-            logger.info(f"{LogEmoji.START} 步骤 3: 格式化结果")
-            title, content, log_content = checker.format_results()
-            logger.info(f"\n{LogEmoji.END}========== 签到总结 ==========\n{title}\n{log_content}")
+                logger.info(f"{LogEmoji.START} 步骤 3: 格式化结果")
+                title, content, log_content = checker.format_verify_results()
+                logger.info(f"\n{LogEmoji.END}========== 核对总结 ==========\n{title}\n{log_content}")
 
-            failed = any(result.code == CheckinStatus.FAILURE for result in checker.results)
-            human_required = any(result.code == CheckinStatus.HUMAN_REQUIRED for result in checker.results)
+                failed = any(result.code == CheckinStatus.FAILURE for result in checker.results)
+            else:
+                # 2. 执行签到
+                logger.info(f"{LogEmoji.START} 步骤 2: 执行签到")
+                checker.checkin_all()
+
+                # 3. 格式化结果
+                logger.info(f"{LogEmoji.START} 步骤 3: 格式化结果")
+                title, content, log_content = checker.format_results()
+                logger.info(f"\n{LogEmoji.END}========== 签到总结 ==========\n{title}\n{log_content}")
+
+                failed = any(result.code == CheckinStatus.FAILURE for result in checker.results)
+                human_required = any(result.code == CheckinStatus.HUMAN_REQUIRED for result in checker.results)
     except Exception as e:
         logger.error(f"{LogEmoji.ERROR} 主程序执行过程中发生未预期的错误: {e}")
         title, content = "# 脚本执行出错", str(e)

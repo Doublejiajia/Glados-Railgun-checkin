@@ -1,5 +1,9 @@
 # Glados自动签到
 
+> **2026-12 现状**：GLaDOS 签到已接入 Cloudflare Turnstile 人机验证，**纯 HTTP 脚本无法完成签到**。本仓库默认运行 `GLADOS_MODE=verify` 只读核对：每天检查 Cookie 是否有效、剩余天数、总积分、当天是否已有签到入账。签到请用浏览器扩展（如 [lankerr/2026-glados-checkin](https://github.com/lankerr/2026-glados-checkin) 的工作台、[Yang-Shihui/glados-checkin-extension](https://github.com/Yang-Shihui/glados-checkin-extension)），或直接在官网点一下。
+>
+> 想要脚本仍尝试签到，设 `GLADOS_MODE=checkin`；遇到 Turnstile 时会如实报「需人工验证」，不会把 Action 变红。
+
 ## 食用方式：
 
 ### 注册一个GLaDOS的账号([注册地址](https://glados.space/landing/0A58E-NV28S-6U3QV-33VMG))
@@ -69,6 +73,7 @@
 
 ## 更新日志
 
+- **2026-12**: 新增 `GLADOS_MODE=verify` **只读核对模式**，并设为 Actions 默认：只查状态、积分与当天流水，不签到、不兑换，结果写入运行摘要。原因是 GLaDOS 已启用 Cloudflare Turnstile，纯 HTTP 无法通过。
 - **2026-01**: 重构代码，添加log输出方便定位，支持新版网址，支持配置积分兑换策略。
 - **2026-04**: 优化代码逻辑，优化日志输出，支持[新版域名](https://railgun.info) ，在 GLADOS_COOKIES 中添加新版域名下的 cookies 即可使用。
 - **2026-12**: 签到改为先取挑战再提交（`nonce` + `proof = SHA256(nonce + ".glados-observe-v1")` + `tsState`），修复 `code 5 / Cloudflare verification failed`；遇到 `turnstile` 挑战时可选用第三方打码服务（`CAPTCHA_API` / `CAPTCHA_KEY`）自动求解，未配置则明确提示人工签到且不计入故障。
