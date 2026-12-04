@@ -582,9 +582,13 @@ class API:
             return ""
 
         self._log("info", LogEmoji.INFO, f"已提交打码任务 {task_id}, 等待 Turnstile token", force=True)
-        deadline = time.time() + self.captcha_timeout
+        # 本地等待要比平台的 timeout 宽一点：平台自己也按 timeout 计时，同时到点必然拿不到结果
+        deadline = time.time() + self.captcha_timeout + 30
+        last_status = None
+        polls = 0
         while time.time() < deadline:
             time.sleep(self.CAPTCHA_POLL_INTERVAL)
+            polls += 1
             try:
                 poll = requests.get(f"{api_base}/result", params={"id": task_id}, headers=headers, timeout=(10, 30), proxies=self._captcha_http_proxies())
                 result = poll.json()
@@ -592,10 +596,15 @@ class API:
                 self._log("warning", LogEmoji.WARNING, f"轮询打码结果失败: {error}", force=True)
                 return ""
 
-            if result.get("status") == "ready":
+            status = result.get("status")
+            if status != last_status and status != "ready":
+                self._log("info", LogEmoji.INFO, f"打码任务 {task_id} 状态: {status} {result.get('errorCode') or ''}", force=True)
+                last_status = status
+
+            if status == "ready":
                 token = (result.get("solution") or {}).get("token", "")
                 if token:
-                    self._log("info", LogEmoji.SUCCESS, f"打码成功, 已取得 Turnstile token (耗时 {result.get('elapsed_time', '?')}s)", force=True)
+                    self._log("info", LogEmoji.SUCCESS, f"打码成功, 已取得 Turnstile token (耗时 {result.get('elapsed_time', '?')}s, 轮询 {polls} 次)", force=True)
                     return token
                 self._log("warning", LogEmoji.WARNING, f"打码返回 ready 但没有 token: {result}", force=True)
                 return ""
@@ -603,7 +612,7 @@ class API:
                 self._log("warning", LogEmoji.WARNING, f"打码失败: {result.get('errorCode')} {result.get('errorDescription', '')}", force=True)
                 return ""
 
-        self._log("warning", LogEmoji.WARNING, "打码等待超时", force=True)
+        self._log("warning", LogEmoji.WARNING, f"打码等待超时（{polls} 次轮询）: 平台未产出 token。若日志里长时间处于 processing, 通常是目标站点整页 Cloudflare 验证导致节点拿不到 token, 需要配置 '{self.ENV_CAPTCHA_PROXY}'", force=True)
         return ""
 
     def _captcha_http_proxies(self) -> Optional[Dict[str, str]]:
@@ -806,7 +815,8 @@ class Checker:
                 self.results.append(result)
                 cookie_results.append(result)
 
-                if result.code in (CheckinStatus.SUCCESS, CheckinStatus.REPEAT):
+                # 只要该域名认可这份 Cookie，就说明后续域名很可能是同一账号，不再重复签到/打码
+                if result.code in (CheckinStatus.SUCCESS, CheckinStatus.REPEAT, CheckinStatus.HUMAN_REQUIRED):
                     completed_domain = domain
 
                 result_message = f"结果: {result.status}"
@@ -872,9 +882,9 @@ class Checker:
             if already_completed:
                 # glados.cloud / glados.space / glados.network 同属一个账号与积分池，重复签到与兑换没有意义
                 result.code = CheckinStatus.NOT_APPLICABLE
-                result.status = "同账号已签到"
+                result.status = "同账号已处理"
                 result.exchange = "未兑换"
-                self._log(cookie_idx, domain, LogEmoji.INFO, "与已签到域名同属一个账号, 跳过重复签到与兑换", force=True)
+                self._log(cookie_idx, domain, LogEmoji.INFO, "与已处理域名同属一个账号, 跳过重复签到与兑换", force=True)
                 return result
 
             # 2. 签到
