@@ -536,17 +536,26 @@ class API:
             payload["turnstile"] = token
         return payload
 
-    def _solve_turnstile(self, turnstile: Dict, nonce: str) -> str:
+    @staticmethod
+    def _turnstile_sitekey(turnstile) -> str:
+        """挑战里的 turnstile 字段可能是 sitekey 字符串，也兼容 {"sitekey": ...} 形态"""
+        if isinstance(turnstile, str):
+            return turnstile.strip()
+        if isinstance(turnstile, dict):
+            return str(turnstile.get("sitekey") or "").strip()
+        return ""
+
+    def _solve_turnstile(self, turnstile, nonce: str) -> str:
         """调用打码平台解 Turnstile，返回 token；未配置或失败均返回空串"""
+        sitekey = self._turnstile_sitekey(turnstile)
+        if not sitekey:
+            self._log("warning", LogEmoji.WARNING, f"挑战响应里的 turnstile 字段无法解析为 sitekey: {turnstile!r}", force=True)
+            return ""
+
         api_base = self.captcha_api.strip().rstrip("/")
         api_key = self.captcha_key.strip()
         if not api_base or not api_key:
             self._log("info", LogEmoji.INFO, f"未配置 '{self.ENV_CAPTCHA_API}' / '{self.ENV_CAPTCHA_KEY}', 跳过打码", force=True)
-            return ""
-
-        sitekey = turnstile.get("sitekey") if isinstance(turnstile, dict) else None
-        if not sitekey:
-            self._log("warning", LogEmoji.WARNING, "挑战响应里没有 sitekey, 无法提交打码任务", force=True)
             return ""
 
         headers = {"Authorization": f"Bearer {api_key}", "user-agent": self.user_agent}
