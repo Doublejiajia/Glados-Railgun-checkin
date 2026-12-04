@@ -70,15 +70,16 @@ jobs:
         GLADOS_COOKIES: ${{ secrets.GLADOS_COOKIES }}
         GLADOS_DOMAINS: ${{ secrets.GLADOS_DOMAINS }}
 
-    - name: Keep alive
-      if: always()
-      uses: liskin/gh-workflow-keepalive@v1 
-        
-    - name: Delete workflow runs
-      uses: Mattraks/delete-workflow-runs@v2
-      with:
-        token: ${{ github.token }}
-        repository: ${{ github.repository }}
-        retain_days: 7
-        keep_minimum_runs: 7
-        delete_run_by_conclusion_pattern: success
+    # 对照实验：暂时停用两个第三方 action，确认「运行成功但点进去没有步骤明细」是否由它们引起
+    # - name: Keep alive
+    #   if: always()
+    #   uses: liskin/gh-workflow-keepalive@v1
+    #
+    # - name: Delete workflow runs
+    #   uses: Mattraks/delete-workflow-runs@v2
+    #   with:
+    #     token: ${{ github.token }}
+    #     repository: ${{ github.repository }}
+    #     retain_days: 7
+    #     keep_minimum_runs: 7
+    #     delete_run_by_conclusion_pattern: success
