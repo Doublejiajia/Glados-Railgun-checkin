@@ -107,6 +107,13 @@ class Config:
     ENV_DOMAINS = "GLADOS_DOMAINS"
     ENV_USER_AGENT = "GLADOS_USER_AGENT"
 
+    """可选的 Turnstile 打码服务（Turnstile-Solver 兼容接口）"""
+    ENV_CAPTCHA_API = "CAPTCHA_API"
+    ENV_CAPTCHA_KEY = "CAPTCHA_KEY"
+    ENV_CAPTCHA_PROXY = "CAPTCHA_PROXY"
+    ENV_CAPTCHA_HTTP_PROXY = "CAPTCHA_HTTP_PROXY"
+    ENV_CAPTCHA_TIMEOUT = "CAPTCHA_TIMEOUT"
+
     """默认兑换计划"""
     DEFAULT_EXCHANGE_PLAN = "plan500"
 
@@ -145,6 +152,11 @@ class Config:
         self.exchange_plan: str = self.DEFAULT_EXCHANGE_PLAN
         self.verbose: bool = self.DEFAULT_VERBOSE
         self.user_agent: str = ""
+        self.captcha_api: str = ""
+        self.captcha_key: str = ""
+        self.captcha_proxy: str = ""
+        self.captcha_http_proxy: str = ""
+        self.captcha_timeout: int = 90
         self._load_config()
 
     @classmethod
@@ -230,6 +242,21 @@ class Config:
             self.user_agent = user_agent_env.strip()
             logger.info(f"{LogEmoji.SUCCESS} 使用 '{self.ENV_USER_AGENT}' 指定的请求 UA: {self.user_agent}")
 
+        self.captcha_api = (os.environ.get(self.ENV_CAPTCHA_API) or "").strip()
+        self.captcha_key = (os.environ.get(self.ENV_CAPTCHA_KEY) or "").strip()
+        self.captcha_proxy = (os.environ.get(self.ENV_CAPTCHA_PROXY) or "").strip()
+        self.captcha_http_proxy = (os.environ.get(self.ENV_CAPTCHA_HTTP_PROXY) or "").strip()
+        timeout_env = (os.environ.get(self.ENV_CAPTCHA_TIMEOUT) or "").strip()
+        if timeout_env:
+            try:
+                self.captcha_timeout = min(180, max(10, int(timeout_env)))
+            except ValueError:
+                logger.warning(f"{LogEmoji.WARNING} 环境变量 '{self.ENV_CAPTCHA_TIMEOUT}' 的值 '{timeout_env}' 无效, 使用默认 90 秒。")
+        if self.captcha_api and self.captcha_key:
+            logger.info(f"{LogEmoji.SUCCESS} 已启用 Turnstile 打码服务: {self.captcha_api}")
+        else:
+            logger.info(f"{LogEmoji.INFO} 未启用打码服务: 遇到 Turnstile 时将提示人工签到。")
+
         domains_env: Optional[str] = os.environ.get(self.ENV_DOMAINS)
         if domains_env:
             parsed_domains = self._parse_domains(domains_env)
@@ -306,11 +333,36 @@ class API:
         "android": "Android",
     }
 
-    def __init__(self, domain: str, cookie_index: int = 0, verbose: bool = False, user_agent: str = ""):
+    """打码平台（Turnstile-Solver 兼容接口）配置"""
+    ENV_CAPTCHA_API = "CAPTCHA_API"
+    ENV_CAPTCHA_KEY = "CAPTCHA_KEY"
+    ENV_CAPTCHA_PROXY = "CAPTCHA_PROXY"
+    ENV_CAPTCHA_TIMEOUT = "CAPTCHA_TIMEOUT"
+
+    DEFAULT_CAPTCHA_TIMEOUT = 90
+    CAPTCHA_POLL_INTERVAL = 1.0
+
+    def __init__(
+        self,
+        domain: str,
+        cookie_index: int = 0,
+        verbose: bool = False,
+        user_agent: str = "",
+        captcha_api: str = "",
+        captcha_key: str = "",
+        captcha_proxy: str = "",
+        captcha_http_proxy: str = "",
+        captcha_timeout: int = DEFAULT_CAPTCHA_TIMEOUT,
+    ):
         self.domain: str = domain
         self.cookie_index: int = cookie_index
         self.verbose: bool = verbose
         self.user_agent: str = user_agent or self.DEFAULT_USER_AGENT
+        self.captcha_api: str = captcha_api
+        self.captcha_key: str = captcha_key
+        self.captcha_proxy: str = captcha_proxy
+        self.captcha_http_proxy: str = captcha_http_proxy
+        self.captcha_timeout: int = captcha_timeout
         self.headers: Dict[str, str] = self._get_headers()
         self.session = requests.Session()
         self.session.headers.update(self.headers)
@@ -463,20 +515,92 @@ class API:
             return None
 
         nonce = challenge["nonce"]
-        if challenge.get("turnstile"):
-            # 浏览器里由 Cloudflare Turnstile 产出 token，脚本算不出来
-            self._log("warning", LogEmoji.WARNING, "本次签到要求 Cloudflare Turnstile 人机验证, 脚本无法完成, 请在浏览器手动签到一次", force=True)
-            return None
+        turnstile = challenge.get("turnstile")
+        if turnstile:
+            token = self._solve_turnstile(turnstile, nonce)
+            if not token:
+                # 没有可用打码服务时，这属于「需要人工」，不是故障
+                self._log("warning", LogEmoji.WARNING, "本次签到要求 Cloudflare Turnstile 人机验证, 且未配置可用的打码服务; 请在浏览器手动签到一次", force=True)
+                return None
 
         # 前端同样会等待 challenge 下发后至少 2.5 秒
         time.sleep(self.CHALLENGE_MIN_DELAY)
 
-        return {
+        payload = {
             "token": self.domain,
             "nonce": nonce,
             "proof": self._checkin_proof(nonce),
-            "tsState": "off",
+            "tsState": "ok" if turnstile else "off",
         }
+        if turnstile:
+            payload["turnstile"] = token
+        return payload
+
+    def _solve_turnstile(self, turnstile: Dict, nonce: str) -> str:
+        """调用打码平台解 Turnstile，返回 token；未配置或失败均返回空串"""
+        api_base = self.captcha_api.strip().rstrip("/")
+        api_key = self.captcha_key.strip()
+        if not api_base or not api_key:
+            self._log("info", LogEmoji.INFO, f"未配置 '{self.ENV_CAPTCHA_API}' / '{self.ENV_CAPTCHA_KEY}', 跳过打码", force=True)
+            return ""
+
+        sitekey = turnstile.get("sitekey") if isinstance(turnstile, dict) else None
+        if not sitekey:
+            self._log("warning", LogEmoji.WARNING, "挑战响应里没有 sitekey, 无法提交打码任务", force=True)
+            return ""
+
+        headers = {"Authorization": f"Bearer {api_key}", "user-agent": self.user_agent}
+        params = {
+            "url": f"https://{self.domain}/console/checkin",
+            "sitekey": sitekey,
+            "action": "checkin",
+            "cdata": nonce,
+            "timeout": str(self.captcha_timeout),
+        }
+        if self.captcha_proxy.strip():
+            params["proxy"] = self.captcha_proxy.strip()
+
+        try:
+            submit = requests.get(f"{api_base}/turnstile", params=params, headers=headers, timeout=(10, 30), proxies=self._captcha_http_proxies())
+            payload = submit.json()
+        except (requests.exceptions.RequestException, ValueError) as error:
+            self._log("warning", LogEmoji.WARNING, f"提交打码任务失败: {error}", force=True)
+            return ""
+
+        task_id = payload.get("taskId")
+        if payload.get("errorId") != 0 or not task_id:
+            self._log("warning", LogEmoji.WARNING, f"打码平台拒绝任务: {payload}", force=True)
+            return ""
+
+        self._log("info", LogEmoji.INFO, f"已提交打码任务 {task_id}, 等待 Turnstile token", force=True)
+        deadline = time.time() + self.captcha_timeout
+        while time.time() < deadline:
+            time.sleep(self.CAPTCHA_POLL_INTERVAL)
+            try:
+                poll = requests.get(f"{api_base}/result", params={"id": task_id}, headers=headers, timeout=(10, 30), proxies=self._captcha_http_proxies())
+                result = poll.json()
+            except (requests.exceptions.RequestException, ValueError) as error:
+                self._log("warning", LogEmoji.WARNING, f"轮询打码结果失败: {error}", force=True)
+                return ""
+
+            if result.get("status") == "ready":
+                token = (result.get("solution") or {}).get("token", "")
+                if token:
+                    self._log("info", LogEmoji.SUCCESS, f"打码成功, 已取得 Turnstile token (耗时 {result.get('elapsed_time', '?')}s)", force=True)
+                    return token
+                self._log("warning", LogEmoji.WARNING, f"打码返回 ready 但没有 token: {result}", force=True)
+                return ""
+            if result.get("errorId") == 1:
+                self._log("warning", LogEmoji.WARNING, f"打码失败: {result.get('errorCode')} {result.get('errorDescription', '')}", force=True)
+                return ""
+
+        self._log("warning", LogEmoji.WARNING, "打码等待超时", force=True)
+        return ""
+
+    def _captcha_http_proxies(self) -> Optional[Dict[str, str]]:
+        """访问打码平台本身用的代理（与其工作代理无关）"""
+        proxy = (self.captcha_http_proxy or "").strip()
+        return {"http": proxy, "https": proxy} if proxy else None
 
     @log_method
     def checkin(self, cookies: str) -> Dict[str, Union[str, CheckinStatus]]:
@@ -715,7 +839,17 @@ class Checker:
     def _checkin_on_domain(self, cookie: str, cookie_idx: int, domain: str, already_completed: bool = False) -> CheckinResult:
         result = CheckinResult(cookie_idx, domain)
 
-        with API(domain, cookie_idx, verbose=self.config.verbose, user_agent=self.config.user_agent) as api:
+        with API(
+            domain,
+            cookie_idx,
+            verbose=self.config.verbose,
+            user_agent=self.config.user_agent,
+            captcha_api=self.config.captcha_api,
+            captcha_key=self.config.captcha_key,
+            captcha_proxy=self.config.captcha_proxy,
+            captcha_http_proxy=self.config.captcha_http_proxy,
+            captcha_timeout=self.config.captcha_timeout,
+        ) as api:
             # 1. 获取状态：同时判断该域名是否认可这份 Cookie
             self._log(cookie_idx, domain, LogEmoji.STATUS, "查询剩余天数")
             days_str, status_code = api.get_status(cookie)
